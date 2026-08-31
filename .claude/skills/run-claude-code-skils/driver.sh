@@ -150,12 +150,33 @@ hooks() {
   printf '{"session_id":"../../pwn"}' | bash "$CLAUDE/hooks/edit-lock.sh"
   [ -e "${SBX}/pwn" ] && bad "edit-lock.sh wrote outside .sync-locks" \
     || ok "edit-lock.sh sanitises a traversal in session_id"
+  # The traversal probe above left a second lock behind. Drop every lock but
+  # drv-1's, or the sync that session-end spawns correctly defers instead of
+  # running, and this reads as a broken detach.
+  find "$CLAUDE/.sync-locks" -name 'session-*.edit' ! -name 'session-drv-1.edit' \
+    -exec rm -f {} + 2>/dev/null
+  rm -f "$CLAUDE/hooks/sync.log"
   printf '{"session_id":"drv-1"}' | bash "$CLAUDE/hooks/session-end.sh" >/dev/null 2>&1
   [ -f "$CLAUDE/.sync-locks/session-drv-1.edit" ] \
     && bad "session-end.sh left the lock behind" || ok "session-end.sh released the lock"
-  if grep -q 'setsid: command not found' "$CLAUDE/hooks/sync.log" 2>/dev/null; then
-    note "session-end.sh could not spawn the follow-up sync: setsid(1) is absent (macOS)"
+
+  # The whole point of releasing the lock is that a sync follows within seconds.
+  # It is detached, so poll rather than assume. The tree is clean here, so the
+  # quiescence gate does not apply and this lands almost immediately.
+  local waited=0
+  while [ "$waited" -lt 15 ]; do
+    grep -q 'up to date with origin/main\|no local changes' "$CLAUDE/hooks/sync.log" 2>/dev/null && break
+    sleep 1; waited=$((waited+1))
+  done
+  if grep -q 'up to date with origin/main\|no local changes' "$CLAUDE/hooks/sync.log" 2>/dev/null; then
+    ok "session-end.sh detached a follow-up sync that ran (${waited}s)"
+  else
+    bad "session-end.sh spawned no working sync within 15s"
+    sed 's/^/       /' "$CLAUDE/hooks/sync.log" 2>/dev/null | head -4
   fi
+  grep -q 'command not found' "$CLAUDE/hooks/sync.log" 2>/dev/null \
+    && bad "session-end.sh hit a missing command: $(grep -m1 'command not found' "$CLAUDE/hooks/sync.log")" \
+    || ok "session-end.sh used no command this host lacks"
   rm -f "$CLAUDE/.sync-locks"/session-*.edit
 }
 
@@ -235,6 +256,51 @@ reflect() {
     *) grep -q '"sess-0001"' "$ST" && ok "--mark-seen recorded the session" \
          || bad "--mark-seen recorded nothing" ;;
   esac
+  # Re-scanning exercises prefix_sha on the read side: the digest recorded by
+  # --mark-seen must match the one recomputed here, or the session looks changed
+  # and comes back forever. This is what catches a sha256sum/shasum mismatch.
+  assert "a marked session is not re-offered" "no unreflected sessions" -- "${run[@]}" --dry-run
+
+  # The digest is the staleness check. An empty or short one silently disables it
+  # for that session forever, so assert the shape, not just that something landed.
+  local got; got="$(jq -r '.sessions["sess-0001"].prefix_sha256 // ""' "$ST")"
+  case "$got" in
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*)
+      [ "${#got}" -eq 64 ] && ok "recorded a full 64-hex digest" \
+        || bad "digest is ${#got} chars, not 64: ${got}" ;;
+    *) bad "recorded digest is empty or not hex: '${got}'" ;;
+  esac
+
+  # macOS has shasum, Linux has sha256sum, and this state file syncs between
+  # them — so the two must agree or every session looks changed on the other host.
+  if command -v sha256sum >/dev/null 2>&1 && command -v shasum >/dev/null 2>&1; then
+    local a b
+    a="$(head -n 16 "${SBX}/fixtures/projects/-Users-x-demo/sess-0001.jsonl" | sha256sum | cut -d' ' -f1)"
+    b="$(head -n 16 "${SBX}/fixtures/projects/-Users-x-demo/sess-0001.jsonl" | shasum -a 256 | cut -d' ' -f1)"
+    [ "$a" = "$b" ] && [ "$a" = "$got" ] \
+      && ok "sha256sum and shasum agree, and match what was recorded" \
+      || bad "hasher disagreement: sha256sum=${a} shasum=${b} recorded=${got}"
+  else
+    note "only one sha256 tool on this host; cross-tool agreement not checked"
+  fi
+
+  # A hasher that fails must stop the pass loudly, not record an empty digest.
+  local shim; shim="${SBX}/brokenbin"
+  mkdir -p "$shim"; printf '#!/bin/sh\nexit 127\n' > "${shim}/sha256sum"
+  chmod +x "${shim}/sha256sum"
+  local st2="${SBX}/fixtures/state-broken.json"; rm -f "$st2"
+  local out2
+  out2="$(PATH="${shim}:$PATH" REFLECT_PROJECTS="${SBX}/fixtures/projects" REFLECT_STATE="$st2" \
+          bash "$CLAUDE/scripts/reflect-batch.sh" --mark-seen 2>&1)"
+  local rc=$?
+  case "$out2" in
+    *"refusing to record"*) [ "$rc" -ne 0 ] && ok "a broken hasher fails the pass loudly (exit ${rc})" \
+                              || bad "reported the hash failure but still exited 0" ;;
+    *) bad "a broken hasher did not stop the pass"; printf '%s\n' "$out2" | sed 's/^/       /' | head -4 ;;
+  esac
+  [ "$(jq -c '.sessions' "$st2" 2>/dev/null)" = "{}" ] \
+    && ok "nothing was recorded when hashing failed" \
+    || bad "recorded state despite a hash failure: $(jq -c '.sessions' "$st2" 2>/dev/null)"
 }
 
 # -------------------------------------------------------------------- check --

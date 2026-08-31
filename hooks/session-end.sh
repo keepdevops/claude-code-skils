@@ -16,6 +16,21 @@ SESSION="$(printf '%s' "$SESSION" | tr -c 'A-Za-z0-9._-' '_')"
 
 # Detached, so ending a session never waits on git or the network. sync-skills.sh
 # takes its own lock, so this racing the timer is harmless.
-setsid "${CLAUDE_HOME}/scripts/sync-skills.sh" >>"${CLAUDE_HOME}/hooks/sync.log" 2>&1 &
+#
+# setsid(1) does not exist on macOS, and the failure was invisible: the lock was
+# released, `sync.log` got one "setsid: command not found" line, and the sync
+# that is supposed to follow a session within seconds silently waited for the
+# next 6-hour timer slot instead. The whole point of releasing the lock promptly
+# is that a deferred sync then happens immediately, so this mattered.
+#
+# The portable equivalent is a subshell that backgrounds the job and exits: the
+# child is reparented to init/launchd, and nohup makes it immune to the SIGHUP
+# sent when the session's process group goes away.
+LOG="${CLAUDE_HOME}/hooks/sync.log"
+if command -v setsid >/dev/null 2>&1; then
+  setsid "${CLAUDE_HOME}/scripts/sync-skills.sh" >>"$LOG" 2>&1 &
+else
+  ( nohup "${CLAUDE_HOME}/scripts/sync-skills.sh" >>"$LOG" 2>&1 & )
+fi
 
 exit 0

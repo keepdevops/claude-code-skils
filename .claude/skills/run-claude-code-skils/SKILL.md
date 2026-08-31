@@ -45,7 +45,7 @@ explicitly: skills need no installation — Claude Code reads them from
 ./.claude/skills/run-claude-code-skils/driver.sh
 ```
 
-Full run on this host: **28 passed, 0 failed** in about 3 seconds. Exit status
+Full run on this host: **35 passed, 0 failed** in about 3 seconds. Exit status
 is 0 only when every check passes.
 
 Targets, each runnable alone (each builds the sandbox first if there isn't one):
@@ -137,11 +137,13 @@ There is no test suite. `driver.sh` is it.
   explicit `!/.claude/` + `/.claude/*` + `!/.claude/skills/` stanza added to
   `.gitignore` before `git status` would even see it. Add anything new to that
   allowlist or `sync-skills.sh` will happily push without it, forever.
-- **`hooks/session-end.sh` is broken on macOS.** It backgrounds the follow-up
-  sync with `setsid`, which does not exist on Darwin. The lock is released, but
-  the "sync seconds after the last session ends" behaviour the design depends on
-  never happens — you wait up to 6 hours for the timer. `sync.log` records
-  `setsid: command not found` and nothing else.
+- **Detaching a background job here must not assume `setsid`.** It does not
+  exist on Darwin, and `hooks/session-end.sh` used it — releasing the lock but
+  never spawning the sync, so the "sync seconds after the last session ends"
+  design silently degraded to the 6-hour timer, with one
+  `setsid: command not found` line in `sync.log` as the only trace. It now falls
+  back to `( nohup … & )`, which reparents to launchd. The driver polls
+  `sync.log` and asserts the sync actually ran (~1s).
 - **Two bash-4/GNU assumptions used to break this repo on macOS. Both are fixed;
   do not reintroduce them.** `hooks/verify-metrics.sh` used `mapfile` (bash 4+,
   and `/bin/bash` here is 3.2.57 with no newer bash on the box) plus GNU
@@ -156,6 +158,21 @@ There is no test suite. `driver.sh` is it.
   `"metric verification found problems"` verdict with an **empty** body — a
   false alarm on every training run. It now counts matches in a separate integer.
   Any new array in these scripts needs the same treatment.
+- **`reflect-batch.sh` hashes with `sha256sum` *or* `shasum -a 256`.** macOS
+  normally has only the latter (this host is unusual in having `/sbin/sha256sum`).
+  They produce identical digests, which matters because `reflect-state.json`
+  syncs between machines — a digest mismatch would make every session look
+  changed on the other host. The driver asserts the two agree.
+- **A command substitution swallows `fail()`.** `prefix_sha` is always called as
+  `$(prefix_sha …)`, and an `exit` inside that subshell does not stop the script:
+  the old code recorded an **empty** digest and sailed on, which permanently
+  disabled the staleness check for that session (the `[ -n "$known_sha" ]` guard
+  downstream reads empty as "nothing recorded"). `prefix_sha` now returns
+  non-zero and every caller checks. Same trap applied to the two
+  `printf … | while read` record loops — a pipeline runs the loop in a subshell,
+  so `fail()` inside it could not stop the pass, and the tally was printed from a
+  precomputed count regardless of what was actually written. Both now read from
+  a heredoc and count real successes.
 - **`hooks/verify-metrics.sh` is still not registered.** Only `PreToolUse`
   (`edit-lock.sh`) and `SessionEnd` (`session-end.sh`) are under the `hooks` key
   in `hooks/hooks.json`, so nothing fires the metric verifier today. It works

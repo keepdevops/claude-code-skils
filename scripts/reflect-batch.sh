@@ -140,7 +140,33 @@ fi
 jq empty "$STATE" 2>/dev/null || fail "state file is not valid JSON: ${STATE}"
 
 now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
-prefix_sha() { head -n "$2" "$1" | sha256sum | cut -d' ' -f1; }
+# macOS ships `shasum`, not `sha256sum`. Both print "<hex>  <name>" and agree on
+# the digest, so switching between them does not invalidate a state file written
+# by the other machine — which matters, because this state is synced across hosts.
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256_of() { sha256sum; }
+elif command -v shasum >/dev/null 2>&1; then
+  sha256_of() { shasum -a 256; }
+else
+  fail "need sha256sum or shasum to hash transcripts"
+fi
+# An empty digest must never reach the state file. If it did, the `[ -n "$known_sha" ]`
+# guard downstream would read it as "no digest recorded" and treat a changed
+# transcript as unchanged forever — a hashing failure that makes the staleness
+# check quietly stop working is exactly the kind of silence this state exists to
+# avoid.
+# Returns non-zero rather than calling fail(), because every caller wraps this in
+# a command substitution — an `exit` in there kills only the subshell and the
+# script sails on with an empty digest. Callers must check.
+prefix_sha() {
+  local digest
+  digest="$(head -n "$2" "$1" | sha256_of | cut -d' ' -f1)"
+  case "$digest" in
+    [0-9a-f][0-9a-f]*) printf '%s' "$digest" ;;
+    *) printf 'could not hash %s (first %s lines): sha256 produced "%s"\n' \
+         "$1" "$2" "$digest" >&2; return 1 ;;
+  esac
+}
 
 # ------------------------------------------------------------------- scan --
 #
@@ -149,7 +175,7 @@ prefix_sha() { head -n "$2" "$1" | sha256sum | cut -d' ' -f1; }
 
 scan() {
   local now; now="$(date +%s)"
-  local f sid project lines turns mt known_lines known_sha
+  local f sid project lines turns mt known_lines known_sha cur_sha
 
   for f in "$PROJECTS"/*/*.jsonl; do
     [ -f "$f" ] || continue
@@ -189,7 +215,12 @@ scan() {
     fi
 
     known_sha="$(jq -r --arg s "$sid" '.sessions[$s].prefix_sha256 // empty' "$STATE")"
-    if [ -n "$known_sha" ] && [ "$(prefix_sha "$f" "$known_lines")" != "$known_sha" ]; then
+    if [ -n "$known_sha" ]; then
+      cur_sha="$(prefix_sha "$f" "$known_lines")" || fail "hashing failed while scanning ${f}"
+    else
+      cur_sha=""
+    fi
+    if [ -n "$known_sha" ] && [ "$cur_sha" != "$known_sha" ]; then
       printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$sid" "$project" "$f" "$lines" 0 diverged
       continue
     fi
@@ -205,12 +236,16 @@ scan() {
 
 # Record one session as read up to $2 lines, with $3 as the outcome.
 record() {
-  local sid="$1" path="$2" lines="$3" outcome="$4" project="$5" tmp
+  local sid="$1" path="$2" lines="$3" outcome="$4" project="$5" tmp digest
+  # Computed before the jq call, not inside it: an unchecked substitution here is
+  # how an empty digest got written, and an empty digest disables the staleness
+  # check for that session permanently.
+  digest="$(prefix_sha "$path" "$lines")" || fail "refusing to record ${sid} without a digest"
   tmp="$(mktemp "${STATE}.XXXXXX")"
   jq --arg s "$sid" \
      --arg p "$project" \
      --argjson l "$lines" \
-     --arg h "$(prefix_sha "$path" "$lines")" \
+     --arg h "$digest" \
      --arg t "$(now_iso)" \
      --arg o "$outcome" \
      '.sessions[$s] = {project:$p, lines:$l, prefix_sha256:$h, reflected_at:$t, outcome:$o}
@@ -261,11 +296,19 @@ else
 fi
 
 if [ "$MODE" = mark ]; then
-  printf '%s\n' "$PENDING" | while IFS=$'\t' read -r sid project path lines from verdict; do
+  # Fed by redirect, not a pipe: a pipeline runs the loop in a subshell, where a
+  # fail() inside record() exits only that subshell and the script carries on to
+  # report a tally it did not achieve.
+  marked=0
+  while IFS=$'\t' read -r sid project path lines from verdict; do
+    [ -n "$sid" ] || continue
     record "$sid" "$path" "$lines" marked-seen "$project"
     printf '  marked seen  %-42s %s\n' "$project" "$sid"
-  done
-  log "recorded ${TOTAL} session(s) as read without reading them"
+    marked=$(( marked + 1 ))
+  done <<EOF
+$PENDING
+EOF
+  log "recorded ${marked} session(s) as read without reading them"
   exit 0
 fi
 
@@ -304,10 +347,15 @@ if timeout 1800 claude -p "$PROMPT" \
      --permission-mode acceptEdits \
      --add-dir "$CLAUDE_HOME" \
      2>&1; then
-  printf '%s\n' "$BATCH" | while IFS=$'\t' read -r sid project path lines from verdict; do
+  taken=0
+  while IFS=$'\t' read -r sid project path lines from verdict; do
+    [ -n "$sid" ] || continue
     record "$sid" "$path" "$lines" processed "$project"
-  done
-  log "recorded ${TAKEN} session(s) as read"
+    taken=$(( taken + 1 ))
+  done <<EOF
+$BATCH
+EOF
+  log "recorded ${taken} session(s) as read"
 else
   # Nothing is recorded, so the next pass retries. At-least-once, by choice:
   # losing a session's evidence is worse than reading it twice, provided the
