@@ -11,3 +11,14 @@
 !/hooks/
 skills/**/.backups/
 hooks/*.log
+
+# The run skill lives in a dotdir, which the allowlist above would drop. Only the
+# skills subtree is tracked — if this checkout ever sits AT ~/.claude, everything
+# else that appears under .claude/ is still machine state.
+!/.claude/
+/.claude/*
+!/.claude/skills/
+
+# sync-skills.sh runs `git add -A` unattended; without this the timer commits
+# macOS Finder droppings into skills-disabled/ and friends every 6 hours.
+.DS_Store
