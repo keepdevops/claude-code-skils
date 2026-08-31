@@ -29,8 +29,34 @@ generic="$HOME/.claude/hooks/verify_metrics_generic.py"
 
 # The ml_logging contract: every run owns a directory containing metrics.jsonl. Any project
 # following it is covered without configuring anything.
-mapfile -t fresh < <(find "$project_dir" -maxdepth 6 -name metrics.jsonl -newermt '-10 minutes' 2>/dev/null | head -20)
-[ "${#fresh[@]}" -gt 0 ] || exit 0
+#
+# PORTABILITY, and why this is not a one-liner. `mapfile` is bash 4+; macOS ships
+# bash 3.2 and nothing newer, so the readarray form died here — and because
+# `set -u` then made ${fresh[@]} an unbound variable, the script fell through to
+# its error branch and reported "metrics did not check out" with an EMPTY body.
+# A verifier that cries wolf when it cannot run is worse than one that is absent.
+# `find -newermt` is GNU-only for the same reason, so the age test is done with
+# the stat(1) two-way fallback used elsewhere in this repo.
+#
+# count is tracked separately because bash 3.2 under `set -u` treats an empty
+# array as unset: ${#fresh[@]} on no matches is itself an error.
+FRESH_SECONDS=${FRESH_SECONDS:-600}
+mtime_of() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
+
+fresh=()
+count=0
+now="$(date +%s)"
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  m="$(mtime_of "$f")"
+  [ -n "$m" ] || continue
+  [ $(( now - m )) -le "$FRESH_SECONDS" ] || continue
+  fresh[count]="$f"
+  count=$(( count + 1 ))
+  [ "$count" -ge 20 ] && break
+done < <(find "$project_dir" -maxdepth 6 -name metrics.jsonl 2>/dev/null)
+
+[ "$count" -gt 0 ] || exit 0
 
 verifier="$project_dir/scripts/verify_metrics.py"
 if [ -x "$verifier" ]; then

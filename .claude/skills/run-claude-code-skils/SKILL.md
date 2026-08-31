@@ -45,9 +45,8 @@ explicitly: skills need no installation — Claude Code reads them from
 ./.claude/skills/run-claude-code-skils/driver.sh
 ```
 
-Full run on this host: **26 passed, 2 failed** in about 3 seconds. The two
-failures are real macOS bugs in the repo, not driver problems — see Gotchas.
-Exit status is 0 only when every check passes.
+Full run on this host: **28 passed, 0 failed** in about 3 seconds. Exit status
+is 0 only when every check passes.
 
 Targets, each runnable alone (each builds the sandbox first if there isn't one):
 
@@ -143,19 +142,24 @@ There is no test suite. `driver.sh` is it.
   the "sync seconds after the last session ends" behaviour the design depends on
   never happens — you wait up to 6 hours for the timer. `sync.log` records
   `setsid: command not found` and nothing else.
-- **`hooks/verify-metrics.sh` cannot run on stock macOS.** It uses `mapfile`,
-  which is bash 4+; `/bin/bash` here is 3.2.57 and there is no other bash. Worse
-  than failing: `set -uo pipefail` lets it fall through to the error branch and
-  emit a `"metric verification found problems"` verdict with an **empty** body —
-  a false alarm on every training run. It is not listed under the `hooks` key in
-  `hooks/hooks.json` (only `PreToolUse`/`edit-lock` and `SessionEnd` are), so
-  nothing fires it today. Fix the bash 4 dependency before registering it.
-- **`scripts/reflect-batch.sh` silently does nothing on macOS.** It calls `flock`
-  unconditionally for `run` and `--mark-seen`. `flock(1)` does not exist on
-  Darwin, the call fails, and the `if ! flock` branch reports *"another reflect
-  pass is already running; nothing to do"* and exits 0 — forever. `--dry-run` and
-  `--status` skip the lock and work fine. `sync-skills.sh` handles this correctly
-  with an `mkdir`-based fallback; `reflect-batch.sh` never got the same treatment.
+- **Two bash-4/GNU assumptions used to break this repo on macOS. Both are fixed;
+  do not reintroduce them.** `hooks/verify-metrics.sh` used `mapfile` (bash 4+,
+  and `/bin/bash` here is 3.2.57 with no newer bash on the box) plus GNU
+  `find -newermt`; `scripts/reflect-batch.sh` called `flock(1)`, which Darwin
+  does not have. Both now use the portable idiom already in `sync-skills.sh` —
+  a `stat -c %Y || stat -f %m` fallback for mtimes, and an atomic `mkdir` lock
+  with a staleness timeout when `flock` is missing. The driver's `metrics` and
+  `reflect` targets assert the fixed behaviour.
+- **In bash 3.2 under `set -u`, an empty array is an *unset* variable.**
+  `${#fresh[@]}` on no matches is itself an error, which is how the old
+  `verify-metrics.sh` fell through to its error branch and emitted a
+  `"metric verification found problems"` verdict with an **empty** body — a
+  false alarm on every training run. It now counts matches in a separate integer.
+  Any new array in these scripts needs the same treatment.
+- **`hooks/verify-metrics.sh` is still not registered.** Only `PreToolUse`
+  (`edit-lock.sh`) and `SessionEnd` (`session-end.sh`) are under the `hooks` key
+  in `hooks/hooks.json`, so nothing fires the metric verifier today. It works
+  when invoked directly; wiring it up is a separate decision.
 - **`grep -c '"type":"user"'` in `reflect-batch.sh` is a literal match with no
   space after the colon.** A fixture transcript built with `json.dumps` gets
   `"type": "user"`, matches zero turns, and is classified `too-short` — which
@@ -180,12 +184,20 @@ There is no test suite. `driver.sh` is it.
   needs `projects/*/*.jsonl` under `CLAUDE_HOME`. The sandbox has none. Point it
   at the driver's fixture with `REFLECT_PROJECTS=` instead.
 - **`reflect-batch.sh` prints "another reflect pass is already running" on a
-  clean machine**: missing `flock`, not a real lock. See Gotchas.
+  clean machine**: a leftover `.sync-locks/reflect.lock.d` from a killed pass.
+  It self-clears after `LOCK_STALE_AFTER` (3600s, overridable); `rmdir
+  <sandbox>/claude/.sync-locks/reflect.lock.d` to reclaim it now. Before the
+  portability fix this same message meant "`flock` is missing" and never cleared.
 - **`sync-skills.sh` prints "N session(s) currently editing; deferring"**: a
   stale `.sync-locks/session-*.edit` from an earlier run. They expire after
   `STALE_AFTER` (900s); `rm -f <sandbox>/claude/.sync-locks/session-*.edit` to
   clear them now.
 - **`sync-skills.sh` prints "edit in progress … waiting for it to settle" and
   sits there**: the quiescence gate. `QUIET_SECONDS=0` for an interactive run.
-- **`fresh: unbound variable` from `verify-metrics.sh`**: the `mapfile` failure
-  above, on bash 3.2.
+- **`verify-metrics.sh` exits 0 with no output**: no `metrics.jsonl` under
+  `CLAUDE_PROJECT_DIR` was modified within `FRESH_SECONDS` (600). That is the
+  correct quiet path — the hook keys off a *recent* run, not the command text.
+  `touch` a fixture's `metrics.jsonl` to make it fire.
+- **`mapfile: command not found` / `fresh: unbound variable` from
+  `verify-metrics.sh`**: the bash 3.2 bug, fixed. If you see it again, someone
+  reintroduced a bash 4 builtin.

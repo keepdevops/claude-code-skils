@@ -91,12 +91,46 @@ command -v jq >/dev/null 2>&1 || fail "jq is required"
 
 mkdir -p "$LOCKDIR"
 
+mtime_of() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
+
+# A pass that dies cannot release its lock, so the lock expires. Long enough to
+# cover a real pass (which invokes claude over several transcripts), short enough
+# that a crash does not park reflection until someone notices.
+LOCK_STALE_AFTER=${LOCK_STALE_AFTER:-3600}
+
 # The timer, a manual run and a SessionEnd-triggered run can collide. Two passes
 # incrementing the same candidate file is how a count ends up wrong, and a wrong
 # count is what promotes a rule.
+#
+# macOS has no flock(1), and `if ! flock` cannot tell "someone else holds it"
+# from "the command does not exist" — so on Darwin this reported "already
+# running" and did nothing, every run, forever. mkdir is atomic on every POSIX
+# filesystem; it is the same fallback sync-skills.sh uses.
+take_lock() {
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"${LOCKDIR}/reflect.lock"
+    flock -n 9 && return 0
+    return 1
+  fi
+  local dir="${LOCKDIR}/reflect.lock.d" held
+  if mkdir "$dir" 2>/dev/null; then
+    trap 'rmdir "${LOCKDIR}/reflect.lock.d" 2>/dev/null' EXIT
+    return 0
+  fi
+  held="$(mtime_of "$dir")"
+  if [ -n "$held" ] && [ $(( $(date +%s) - held )) -gt "$LOCK_STALE_AFTER" ]; then
+    log "removing a stale reflect lock (older than ${LOCK_STALE_AFTER}s)"
+    rmdir "$dir" 2>/dev/null
+    if mkdir "$dir" 2>/dev/null; then
+      trap 'rmdir "${LOCKDIR}/reflect.lock.d" 2>/dev/null' EXIT
+      return 0
+    fi
+  fi
+  return 1
+}
+
 if [ "$MODE" = run ] || [ "$MODE" = mark ]; then
-  exec 9>"${LOCKDIR}/reflect.lock"
-  if ! flock -n 9; then
+  if ! take_lock; then
     log "another reflect pass is already running; nothing to do"
     exit 0
   fi
@@ -106,7 +140,6 @@ fi
 jq empty "$STATE" 2>/dev/null || fail "state file is not valid JSON: ${STATE}"
 
 now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
-mtime_of() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
 prefix_sha() { head -n "$2" "$1" | sha256sum | cut -d' ' -f1; }
 
 # ------------------------------------------------------------------- scan --
